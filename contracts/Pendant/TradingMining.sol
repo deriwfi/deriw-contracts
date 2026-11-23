@@ -35,7 +35,7 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 ///         amounts are scaled by 1e12 to DER 18 decimals.
 ///      7. Amount units (quick reference):
 ///         - USD / prices inside the Vault: 30 decimals (converted here via USD_DECIMALS_TO_6)
-///         - USDT balances and minimum reserve: 6 decimals
+///         - USDT balances: 6 decimals (the retired minReserve slot is not used by any path)
 ///         - Queue debt (originalDebt / paid / remaining): the collateral token's own units, the
 ///           same unit as Vault.poolAmounts, obtained through IVault.usdToTokenMin. For the main
 ///           pools (USDT collateral) the value is numerically identical to 6 decimals.
@@ -51,6 +51,13 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 ///          calculation, transfer or event, so a close / liquidation behaves exactly as if the
 ///          contract had no mining at all, and syncTrackedLp freezes H. Governance must call
 ///          setMiningEnabled(true) after the upgrade.
+///      11. Short-hold guard: a losing close or a liquidation only mints when the position has been
+///          held for at least minHoldTime[targetToken] seconds (DEFAULT_MIN_HOLD_TIME = 30 when
+///          unset, governable per pool via setMinHoldTime, capped at 7 days). The window starts at
+///          the first increase and is NOT restarted by adding to the position; it is cleared once
+///          the position is fully closed. A rejected payout emits LossExcluded with
+///          SKIP_SHORT_HOLD and still credits the loss to the pool and to the water level, so only
+///          the mint is skipped.
 contract TradingMining is Synchron {
     using SafeERC20 for IERC20;
 
@@ -186,6 +193,9 @@ contract TradingMining is Synchron {
         uint256 availableDer;   // min(derSource balance, allowance to this contract); caps the payout
         bool miningEnabled;     // false = nothing will actually be minted, so `payout` is reported as 0
                                 // while the other figures (loss, base, level, zone) stay valid
+        bool holdTimePassed;    // false = the position is still inside minHoldTime, so the close
+                                // would emit LossExcluded and `payout` is reported as 0 while the
+                                // other figures stay valid
     }
 
     // ==================== Storage (order is fixed, append only) ====================
@@ -547,6 +557,8 @@ contract TradingMining is Synchron {
     ///      Profitable closes are paid when the pool has cash and the queue is empty; otherwise the
     ///      whole profit is enqueued. Non-main pools emit NonMainPoolSkipped and get the full delta
     ///      back, so the Vault keeps its legacy behaviour for meme / channel pools.
+    ///      A losing close inside minHoldTime mints nothing: the loss is still credited to the pool
+    ///      and still moves the watermark, but LossExcluded is emitted instead of MintRecorded.
     /// @param _indexToken Index token of the position
     /// @param _collateralToken Collateral token
     /// @param _account Position owner
@@ -580,7 +592,9 @@ contract TradingMining is Synchron {
                 targetToken, _account, key, _indexToken, _collateralToken, _isLong, adjustedDelta
             );
         } else {
-            _settleLoss(targetToken, _account, key, _collateralToken, adjustedDelta);
+            // p is already loaded, so its lastIncreasedTime is handed over instead of re-reading
+            // the position inside the hold check
+            _settleLoss(targetToken, _account, key, _collateralToken, adjustedDelta, p.lastIncreasedTime);
             payableUsd = 0;
         }
     }
@@ -595,12 +609,14 @@ contract TradingMining is Synchron {
     /// @param _key Position identifier
     /// @param _collateralToken Collateral token
     /// @param _adjustedDelta Realised loss at the execution price, slippage included (USD 30)
+    /// @param _vaultLastIncreasedTime `lastIncreasedTime` of the position already read by the caller
     function _settleLoss(
         address _targetToken,
         address _account,
         bytes32 _key,
         address _collateralToken,
-        uint256 _adjustedDelta
+        uint256 _adjustedDelta,
+        uint256 _vaultLastIncreasedTime
     ) internal {
         // Payout base = the realised loss at the execution price, i.e. slippage included.
         // Slippage is treated as a genuine loss: it is neither stripped nor capped against a
@@ -609,11 +625,51 @@ contract TradingMining is Synchron {
         uint256 mintBase = _adjustedDelta / USD_DECIMALS_TO_6;
         if(mintBase == 0) return;
 
+        // Short-hold guard: a position opened and closed within minHoldTime of its pool earns
+        // nothing, which keeps a trader from farming DER by opening and instantly closing at a
+        // controlled price. The loss itself still reaches the pool and still moves the watermark;
+        // only the mint is skipped.
+        if(!_holdTimePassed(_targetToken, _key, _vaultLastIncreasedTime)) {
+            emit LossExcluded(_targetToken, _account, _key, mintBase, SKIP_SHORT_HOLD);
+            return;
+        }
+
         _mint(MintRequest(
             _targetToken, _account, _key, _collateralToken,
             mintBase, mintBase,
             IVault(vault).usdToTokenMin(_collateralToken, _adjustedDelta), false
         ));
+    }
+
+    /// @dev Whether a position has been held long enough to earn DER
+    /// @dev The timestamp written by `touchLastIncreaseTime` wins, because it is what the Vault
+    ///      maintains while the position is open. The Vault's own `lastIncreasedTime` is only a
+    ///      fallback for positions opened before that record existed; it is passed in by the caller
+    ///      because every caller has already loaded the position.
+    ///      A missing timestamp on both sides is treated as "held long enough", so a fresh
+    ///      deployment does not silently disable minting for the whole book.
+    /// @param _targetToken Main-pool targetToken
+    /// @param _key Position identifier
+    /// @param _vaultLastIncreasedTime `lastIncreasedTime` read from the Vault position
+    /// @return true when the holding time already covers minHoldTime
+    function _holdTimePassed(address _targetToken, bytes32 _key, uint256 _vaultLastIncreasedTime)
+        internal
+        view
+        returns (bool)
+    {
+        uint256 openedAt = lastIncreaseTime[_key];
+        if(openedAt == 0) openedAt = _vaultLastIncreasedTime;
+        if(openedAt == 0) return true;
+
+        return block.timestamp - openedAt >= _minHoldTime(_targetToken);
+    }
+
+    /// @dev Effective minimum holding time of a pool, falling back to DEFAULT_MIN_HOLD_TIME
+    /// @param _targetToken Main-pool targetToken
+    /// @return Seconds
+    function _minHoldTime(address _targetToken) internal view returns (uint256) {
+        uint256 v = minHoldTime[_targetToken];
+        return v == 0 ? DEFAULT_MIN_HOLD_TIME : v;
     }
 
     /// @dev PnL of the closing part at the given execution price (mirrors the Vault's own call)
@@ -682,7 +738,10 @@ contract TradingMining is Synchron {
     ///      `collateral - fees - liquidationFee` to the pool right AFTER this call, so
     ///      the credit is still pending here: the live level is the pre-settlement one and
     ///      `_poolCredit` only shifts the post-settlement level.
-    ///      Liquidations are not subject to any hold-time rule.
+    ///      The same short-hold guard as a normal losing close applies: a position liquidated before
+    ///      minHoldTime of its pool has elapsed earns nothing and emits LossExcluded. A liquidation
+    ///      pays out the whole collateral rather than the price loss, so without the guard it would
+    ///      be the cheapest way to farm DER.
     /// @param _indexToken Index token of the position
     /// @param _collateralToken Collateral token
     /// @param _account Position owner (DER receiver)
@@ -700,8 +759,20 @@ contract TradingMining is Synchron {
         if(targetToken == address(0)) return;
 
         bytes32 key = IVault(vault).getPositionKey(_account, _collateralToken, _indexToken, _isLong);
-        uint256 mintBase = IVault(vault).getPositionFrom(key).collateral / USD_DECIMALS_TO_6;
+
+        // Read the position once: the collateral is the payout base and lastIncreasedTime feeds
+        // the short-hold guard below
+        IEventStruct.Position memory pos = IVault(vault).getPositionFrom(key);
+        uint256 mintBase = pos.collateral / USD_DECIMALS_TO_6;
         if(mintBase == 0) return;
+
+        // Same guard as a normal losing close. Without it a trader could open and immediately get
+        // liquidated, because a liquidation pays out the whole collateral rather than the price
+        // loss, so it is the cheapest way to farm DER.
+        if(!_holdTimePassed(targetToken, key, pos.lastIncreasedTime)) {
+            emit LossExcluded(targetToken, _account, key, mintBase, SKIP_SHORT_HOLD);
+            return;
+        }
 
         // Liquidation: the Vault reports BEFORE crediting the pool, so the credit is
         // still pending here and is flagged as a liquidation for the event only.
@@ -915,10 +986,12 @@ contract TradingMining is Synchron {
     ///      5. payout = _computeMint(mint base, current level, effective H, decay factor)
     ///      Read-only: nothing is stored and no DER is moved.
     ///      While mining is OFF, `payout` (and the `rate` derived from it) is reported as 0, because
-    ///      nothing will actually be minted, and `p.miningEnabled` is false. The other figures
-    ///      (realised loss, mint base, level, effective H, zone) stay valid: they describe the
-    ///      position, not the reward. Integrators should check `p.miningEnabled` before showing a
-    ///      payout at all.
+    ///      nothing will actually be minted, and `p.miningEnabled` is false. The same happens while
+    ///      the position is still inside `minHoldTime`: `payout` is 0 and `p.holdTimePassed` is
+    ///      false, because the close would emit LossExcluded instead of minting. The other figures
+    ///      (realised loss, mint base, level, effective H, zone) stay valid in both cases: they
+    ///      describe the position, not the reward. Integrators should check `p.miningEnabled` and
+    ///      `p.holdTimePassed` before showing a payout at all.
     ///      WARNING: this is an ESTIMATE taken at the moment of the call. The actual payout is
     ///      priced at execution time, using the price and the pool level that exist in the block
     ///      where the close is settled, so the minted amount can differ. Integrators must present
@@ -954,11 +1027,14 @@ contract TradingMining is Synchron {
         CurveParams memory c = curveParams[targetToken];
         if(c.threshold == 0 || c.decayS == 0) return p;
 
-        IEventStruct.Position memory pos = IVault(vault).getPositionFrom(
-            IVault(vault).getPositionKey(_account, _collateralToken, _indexToken, _isLong)
-        );
+        bytes32 key = IVault(vault).getPositionKey(_account, _collateralToken, _indexToken, _isLong);
+        IEventStruct.Position memory pos = IVault(vault).getPositionFrom(key);
         if(pos.size == 0) return p;
         if(_sizeDelta > pos.size) _sizeDelta = pos.size;
+
+        // Same short-hold guard the mint path applies, evaluated against the position as it stands
+        // now. Reported even when false so the caller can tell "no reward yet" from "no position".
+        p.holdTimePassed = _holdTimePassed(targetToken, key, pos.lastIncreasedTime);
 
         // Same price the Vault will settle at: slippage included
         (, uint256 exitPrice,) = ISlippage(IVault(vault).slippage()).getDecreaseSlipPrice(
@@ -989,6 +1065,10 @@ contract TradingMining is Synchron {
         // Mining off: nothing is actually minted, so the payout is reported as zero while the other
         // figures stay valid (they describe the position, not the reward)
         if(!miningEnabled) p.payout = 0;
+
+        // Short hold: the close would emit LossExcluded instead of minting, so the payout is zero
+        // for the same reason as above. `holdTimePassed` tells the caller which case it is
+        if(!p.holdTimePassed) p.payout = 0;
 
         // Derived from the reported payout, so it is 0 whenever nothing would be minted
         p.rate = p.payout / (p.mintBase * DER_SCALE);
@@ -1118,7 +1198,9 @@ contract TradingMining is Synchron {
     /// @param _targetToken Main-pool targetToken
     /// @param _account Creditor
     /// @param _positionKey Source position identifier
+    /// @param _indexToken Index token the debt originated from
     /// @param _collateralToken Debt token
+    /// @param _isLong Direction of the source position
     /// @param _debtAmount Debt amount (collateral token units, the same unit as poolAmounts)
     /// @return id New queue id
     function _enqueue(
@@ -1295,6 +1377,10 @@ contract TradingMining is Synchron {
 
     /// @dev Pay out DER and update H, then emit the record. Returns immediately (no transfer, no
     ///      event) while mining is disabled, so the switch is invisible on chain
+    /// @dev This function assumes the caller has already cleared the short-hold guard: both
+    ///      `_settleLoss` and `recordLiquidation` call `_holdTimePassed` first and emit
+    ///      LossExcluded without reaching here. The guard is a pre-condition of minting, not
+    ///      something this payout step re-checks.
     /// @param _req Payout request (target token, receiver, position, payout base, pool credit and
     ///        the liquidation flag)
     function _mint(MintRequest memory _req) internal {
@@ -1406,7 +1492,11 @@ contract TradingMining is Synchron {
     /// @dev Freezes while mining is off. The check lives here, on the single write path, rather than
     ///      only in syncTrackedLp: profit payouts, excess sweeps and governance re-config all reach
     ///      this function directly, and any of them would otherwise record a peak during the pause
+    /// @param _targetToken Main-pool targetToken
+    /// @param _lp Water level the update is evaluated at
     /// @param _hBefore Stored H already loaded by the caller (avoids a duplicate SLOAD)
+    /// @param c Curve parameters of the pool
+    /// @return h Stored H after the update
     function _updateHighWatermark(address _targetToken, int256 _lp, uint256 _hBefore, CurveParams memory c)
         internal
         returns (uint256 h)
@@ -1423,6 +1513,7 @@ contract TradingMining is Synchron {
     ///      the rate math and the views so their definitions cannot drift apart.
     /// @param _lp Water level the rate is evaluated at
     /// @param _hStart Stored H already loaded by the caller
+    /// @param c Curve parameters of the pool
     /// @return h Effective high watermark
     function _effectiveHighWatermark(int256 _lp, uint256 _hStart, CurveParams memory c)
         internal
@@ -1432,5 +1523,150 @@ contract TradingMining is Synchron {
         h = _hStart;
         int256 x = _lp - int256(c.threshold);
         if(x > 0 && uint256(x) > h) h = uint256(x);
+    }
+
+    // ***********************************************************************************
+
+    /// @notice Default minimum holding time, in seconds, used when a pool has no explicit value
+    uint256 public constant DEFAULT_MIN_HOLD_TIME = 30;
+
+    /// @notice Upper bound accepted by setMinHoldTime (7 days). Without a cap a governance call
+    ///         could set an absurd value and silently disable minting for that pool.
+    uint256 public constant MAX_MIN_HOLD_TIME = 7 days;
+
+    /// @notice Minimum holding time before a realised loss counts towards minting, per targetToken
+    /// @dev Seconds. Zero means "not set", in which case DEFAULT_MIN_HOLD_TIME (30s) applies;
+    ///      callers should read getMinHoldTime() rather than this mapping directly.
+    ///      Declared last, after every existing variable, so the storage layout of an already
+    ///      deployed proxy stays untouched.
+    mapping(address => uint256) public minHoldTime;
+
+    /// @notice positionKey => timestamp the hold window started (0 = no record)
+    /// @dev Written by `touchLastIncreaseTime` on the first increase of a position and cleared by
+    ///      `clearLastIncreaseTime` once the position is gone. Adding to an open position does NOT
+    ///      reset it: the window is measured from the first open, which is the product rule.
+    ///      Kept private so readers go through `getLastIncreaseTime`, which also exposes the Vault
+    ///      fallback. Declared after `minHoldTime` so the storage layout of an already deployed
+    ///      proxy stays untouched.
+    mapping(bytes32 => uint256) lastIncreaseTime;
+
+    /// @notice Emitted when the minimum holding time of a pool is updated
+    /// @param targetToken Main-pool targetToken
+    /// @param oldValue Previous stored value (0 = the default applied)
+    /// @param newValue New stored value (0 = back to the default)
+    event MinHoldTimeSet(address indexed targetToken, uint256 oldValue, uint256 newValue);
+
+    /// @notice Set the minimum holding time of a main pool
+    /// @dev Governance only. 0 restores DEFAULT_MIN_HOLD_TIME. A non-main pool emits
+    ///      NonMainPoolSkipped and is left untouched instead of reverting, so a batch script can
+    ///      walk every index token.
+    /// @param _indexToken Index token, a channel token is resolved to its main-pool token
+    /// @param _seconds New minimum holding time in seconds (0 = default, max 7 days)
+    function setMinHoldTime(address _indexToken, uint256 _seconds) external onlyGov {
+        if(_seconds > MAX_MIN_HOLD_TIME) revert("minHoldTime err");
+
+        address targetToken = _mainPoolTarget(_indexToken);
+        if(targetToken == address(0)) return;
+
+        uint256 oldValue = minHoldTime[targetToken];
+        minHoldTime[targetToken] = _seconds;
+
+        emit MinHoldTimeSet(targetToken, oldValue, _seconds);
+    }
+
+    function getMinHoldTime(address _indexToken) public view returns (uint256) {
+        uint8 coinType = _getCoinType(_indexToken);
+        if(coinType != 1) return 0;
+        address targetToken = IDataReader(dataReader).getTargetIndexToken(_indexToken);
+        uint256 v = minHoldTime[targetToken];
+        return v == 0 ? DEFAULT_MIN_HOLD_TIME : v;
+    }
+
+    /// @notice Reason code: the position was held for less than minHoldTime, so no DER was minted
+    uint8 public constant SKIP_SHORT_HOLD = 4;
+
+    /// @notice Emitted when a realised loss is not converted into DER
+    /// @param targetToken Main-pool targetToken
+    /// @param account Trader whose loss was excluded
+    /// @param key Position identifier
+    /// @param amount Payout base that would have been minted, in USDT
+    /// @param reason Reason code (see the SKIP_* constants)
+    event LossExcluded(
+        address indexed targetToken,
+        address indexed account,
+        bytes32 indexed key,
+        uint256 amount,
+        uint8 reason
+    );
+
+    /// @notice Emitted when the hold window of a position starts
+    /// @param key Position identifier from `IVault.getPositionKey`
+    /// @param timestamp Block timestamp recorded as the open time
+    event LastIncreaseTimeSet(bytes32 indexed key, uint256 timestamp);
+
+    /// @notice Emitted when the hold record of a closed position is dropped
+    /// @param key Position identifier from `IVault.getPositionKey`
+    event LastIncreaseTimeCleared(bytes32 indexed key);
+
+    /// @notice Start the hold window of a position
+    /// @dev Called by the Vault before the position is written, so it fires on the first increase
+    ///      only. One guard keeps it silent afterwards: a stored `lastIncreaseTime` means the
+    ///      window already started, so adding to an open position does NOT restart it. That is the
+    ///      product rule (the window is measured from the first open), not an oversight.
+    ///      The timestamp itself is taken from the Vault when the position already exists, so an
+    ///      upgrade does not hand every existing position a fresh window; a brand new position
+    ///      starts at `block.timestamp`.
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    function touchLastIncreaseTime(bytes32 _key) external onlyRecorder {
+        // A stored record means the window already started: adding to an open position must not
+        // restart it, which is the product rule stated above
+        if(lastIncreaseTime[_key] != 0) return;
+
+        IEventStruct.Position memory pos = IVault(vault).getPositionFrom(_key);
+        uint256 _lastIncreasedTime = pos.lastIncreasedTime;
+
+        // A position the Vault already tracks keeps its own open time, so upgrading the system
+        // does not hand every existing position a fresh window. A brand new position starts now.
+        _setLastIncreaseTime(_key, _lastIncreasedTime != 0 ? _lastIncreasedTime : block.timestamp);
+    }
+
+    /// @dev Store the hold-window start and announce it
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    /// @param _timestamp Timestamp to record as the open time
+    function _setLastIncreaseTime(bytes32 _key, uint256 _timestamp) internal {
+        lastIncreaseTime[_key] = _timestamp;
+        emit LastIncreaseTimeSet(_key, _timestamp);
+    }
+
+    /// @notice Drop the hold record of a position that no longer exists
+    /// @dev Called by the Vault AFTER `delete positions[key]`, which is what makes the `_size`
+    ///      check below mean "fully closed". A partial decrease keeps the record, otherwise the
+    ///      remaining size would look like a fresh open and inherit a new window.
+    ///      Silent when the position still has size or when there is nothing stored.
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    function clearLastIncreaseTime(bytes32 _key) external onlyRecorder {
+        (uint256 _openedAt, ,uint256 _size) = getLastIncreaseTime(_key);
+        if(_size != 0) return;
+        if(_openedAt == 0) return;
+
+        delete lastIncreaseTime[_key];
+        emit LastIncreaseTimeCleared(_key);
+    }
+
+    /// @notice Hold-window details of a position
+    /// @dev Reads the Vault position, so this is a view helper for tooling. The mint path does not
+    ///      call it: `recordPnl` / `recordLiquidation` already hold the position and pass
+    ///      `lastIncreasedTime` into `_holdTimePassed` directly.
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    /// @return openedAt Timestamp the hold window started: the stored record when present, else the
+    ///         Vault's `lastIncreasedTime`, else 0 when the position is unknown
+    /// @return vaultLastIncreasedTime `lastIncreasedTime` currently stored in the Vault position
+    /// @return size Current position size, 0 when the position no longer exists
+    function getLastIncreaseTime(bytes32 _key) public view returns (uint256, uint256, uint256) {
+        uint256 v = lastIncreaseTime[_key];
+        IEventStruct.Position memory pos = IVault(vault).getPositionFrom(_key);
+        if(v != 0) return (v, pos.lastIncreasedTime, pos.size);
+
+        return (pos.lastIncreasedTime, pos.lastIncreasedTime, pos.size);
     }
 }

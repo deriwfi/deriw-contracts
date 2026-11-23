@@ -106,7 +106,6 @@ interface IVault is IEventStruct {
     
     function tokenToUsdMin(address _token, uint256 _tokenAmount) external view returns (uint256);
 
-    function priceFeed() external view returns (address);
     function liquidationFeeUsd() external view returns (uint256);
     function marginFeeBasisPoints() external view returns (uint256);
 

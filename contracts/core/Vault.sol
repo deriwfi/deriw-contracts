@@ -92,7 +92,6 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
     event DecreasePosition(DecreaseEvent decreaseEvent, uint256 collateralValue);
     event LiquidatePosition(LiquidateEvent liquidateEvent);
     event ClosePosition(ClosePositionEvent cEvent);
-    event DecreasePositionEvent(DecreaseEventFor dt, uint256 collateralValue);
     event UpdateFundingRate(address token, uint256 fundingRate);
     event UpdatePnl(bytes32 key, bool hasProfit, uint256 delta);
     event DirectPoolDeposit(address _indexToken, address _collateralToken, uint256 amount);
@@ -129,17 +128,6 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
         address _token, 
         address _receiver, 
         uint256 amount
-    );
-
-    event LiquidatePositionEvent(
-        bytes32 key,
-        address from, 
-        address to, 
-        uint256 amount, 
-        uint256 beforeAmount, 
-        uint256 afterAmount,
-        uint256 beforeValue,
-        uint256 afterValue
     );
 
     event CollectMarginFees(
@@ -238,16 +226,13 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
         gov = _gov;
     }
 
-    function setPriceFeed(address _priceFeed) external {
-        _onlyGov();
-        priceFeed = _priceFeed;
-    }
-
     function setMaxLeverage(uint256 _maxLeverage) external {
         _onlyGov();
         if(_maxLeverage < MIN_LEVERAGE || _maxLeverage > MAX_LEVERAGE) revert();
         maxLeverage = _maxLeverage;
     }
+
+    function setPriceFeed(address /*_priceFeed*/) external {}
 
     function setMaxGlobalShortSize(address _token, uint256 _amount) external {
         _onlyGov();
@@ -352,6 +337,8 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
             = vaultUtils.getCalculatePositionData(_key, _collateralToken, _indexToken);
             
         bytes32 key = getPositionKey(_account, _collateralToken, _indexToken, _isLong);
+        vaultUtils.touchLastIncreaseTime(key);
+
         iEvent = IncreaseEvent(_key, key, _account, _collateralToken, _indexToken, 
             collateralDeltaUsd, _sizeDelta, _isLong, price, fee);
 
@@ -551,20 +538,8 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
             emit ClosePosition(cEvent);
 
             delete positions[key];
+            vaultUtils.clearLastIncreaseTime(key);
         }
-
-        DecreaseEventFor memory dt = DecreaseEventFor(
-            rtl.cType, 
-            rtl._key, 
-            key, 
-            address(this), 
-            _receiver, 
-            0, 
-            0, 
-            0, 
-            0, 
-            0
-        );
 
         if (_isLong) {
             _decreaseGlobalLongSize(rtl._account, rtl._indexToken, rtl._sizeDelta);   
@@ -578,16 +553,9 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
             address tokenFor = rtl._collateralToken;
             amountOutAfterFees = usdToTokenMin(tokenFor, usdOutAfterFee);
 
-            dt.amount = amountOutAfterFees;
-
-            TransferAmountData memory tData = _transferOut(rtl._indexToken, tokenFor, amountOutAfterFees, rec);
-            
-            dt.beforeAmount = tData.beforeAmount;
-            dt.beforeValue = tData.beforeValue;
-            dt.afterAmount = tData.afterAmount;
-            dt.afterValue = tData.afterValue;
-
-           emit DecreasePositionEvent(dt, _collateralValue);
+            // Only the transfer itself matters now: the bookkeeping values it returned were solely
+            // for the removed DecreasePositionEvent
+            _transferOut(rtl._indexToken, tokenFor, amountOutAfterFees, rec);
         }
 
         dData.amountOutAfterFees = amountOutAfterFees;
@@ -698,6 +666,7 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
             }
             
             delete positions[key];
+            vaultUtils.clearLastIncreaseTime(key);
             includeAmmPrice = true;
         }
     }
@@ -1074,7 +1043,7 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
         maxGlobalLongSizes[_token] = _amount;
     }
 
-    uint256 public constant MAX_LEVERAGE = 1000 * 10000; // 1000x;
+    uint256 public constant MAX_LEVERAGE = 3000 * 10000; // 3000x;
 
     // *******************************************************************
     function dataReader() public view returns(IDataReader) {
@@ -1139,20 +1108,13 @@ contract Vault is Synchron, ReentrancyGuard, IEventStruct {
 
     address liquidationFeeReceiver;
 
-    function _liquidatePositionFor(address _indexToken, bytes32 _key, address _collateralToken, address _feeReceiver, uint256 _liquidationFeeUsd) internal {
+    function _liquidatePositionFor(address _indexToken, bytes32 /*_key*/, address _collateralToken, address _feeReceiver, uint256 _liquidationFeeUsd) internal {
         uint256 tokenAmount = usdToTokenMin(_collateralToken, _liquidationFeeUsd);
-        TransferAmountData memory tData = _transferOut(_indexToken, _collateralToken, tokenAmount, _feeReceiver);
 
-        emit LiquidatePositionEvent(
-            _key, 
-            address(this), 
-            _feeReceiver, 
-            tokenAmount, 
-            tData.beforeAmount, 
-            tData.afterAmount, 
-            tData.beforeValue, 
-            tData.afterValue
-        );
+        // Only the transfer itself matters now: the bookkeeping values it returned were solely for
+        // the removed LiquidatePositionEvent
+        _transferOut(_indexToken, _collateralToken, tokenAmount, _feeReceiver);
+
         emit LiquidationFeeUsd(_collateralToken, _liquidationFeeUsd, tokenAmount, _indexToken);
     }
 

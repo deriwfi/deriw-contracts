@@ -59,4 +59,8 @@ interface ITradingMining {
     function settleQueue(address _indexToken, uint256 _maxCount)
         external
         returns (uint256 processed, uint256 paidTotal);
+
+    function touchLastIncreaseTime(bytes32 _key) external;
+
+    function clearLastIncreaseTime(bytes32 _key) external;
 }

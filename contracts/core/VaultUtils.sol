@@ -593,40 +593,48 @@ contract VaultUtils is Synchron, IEventStruct {
     }
 
     // **************************************************************
+    /// @notice Denominator of `liquidationFeeRate`: 6-decimal precision, so 1000000 = 100%
+    /// @dev    Deliberately separate from BASIS_POINTS_DIVISOR (10000). The fee rate needs finer
+    ///         granularity than 1 bp to express sub-basis-point fees at high leverage, where a
+    ///         single bp of a large notional is a noticeable amount. Mixing the two divisors is
+    ///         the one way to get this wrong, so they are never used interchangeably below.
+    uint256 public constant LIQUIDATION_FEE_RATE_DIVISOR = 1e6;
+
     event SetLiquidationFeeRate(address indexed indexToken, uint256 liquidationFeeRate);
-    /// @notice Per-token liquidation fee ratio in basis points (must be <= 100, i.e. <= 1%), set by governance
+    /// @notice Per-token liquidation fee ratio with 6-decimal precision (must be <= 10000, i.e. <= 1%), set by governance
     mapping(address => uint256) liquidationFeeRate;
     /**
-     * @notice Set the liquidation fee ratio (in basis points) for a token
+     * @notice Set the liquidation fee ratio (6-decimal precision) for a token
      * @dev    Only callable by governance. Resolves channel tokens to their underlying index token.
-     *         Value must be less than or equal to 100 basis points (1%).
+     *         Value must be less than or equal to 10000, which is 1% of LIQUIDATION_FEE_RATE_DIVISOR.
+     *         1 bp = 100 in this scale, so the old basis-point values have to be multiplied by 100.
      * @param _indexToken The token to configure (auto-resolved to its underlying index token)
-     * @param _liquidationFeeRate The new liquidation fee ratio in basis points
+     * @param _liquidationFeeRate The new liquidation fee ratio, scaled by 1e6
      */
     function setLiquidationFeeRate(address _indexToken, uint256 _liquidationFeeRate) external onlyGov() {
         _indexToken = dataReader().getIndexToken(_indexToken);
-        require(_indexToken != address(0) && _liquidationFeeRate <= 100, "rate err");
+        require(_indexToken != address(0) && _liquidationFeeRate <= 10000, "rate err");
         liquidationFeeRate[_indexToken] = _liquidationFeeRate;
 
         emit SetLiquidationFeeRate(_indexToken, _liquidationFeeRate);
     }
 
     /**
-     * @notice Get the liquidation fee rate (in basis points) for a token
+     * @notice Get the liquidation fee rate (6-decimal precision) for a token
      * @dev    Resolves channel tokens to their underlying index token before reading.
-     *         Defaults to 10 basis points (0.1%) when the token has not been configured.
+     *         Defaults to 1000, which is 10 basis points (0.1%) on the 1e6 scale.
      * @param  _indexToken The token to query (auto-resolved to its underlying index token)
-     * @return The liquidation fee rate in basis points (default 10 if unset)
+     * @return The liquidation fee rate scaled by 1e6 (default 1000 if unset)
      */
     function getLiquidationFeeRate(address _indexToken) public view returns(uint256) {
         _indexToken = dataReader().getIndexToken(_indexToken);
         uint256 _liquidationFeeRate = liquidationFeeRate[_indexToken];
-        return _liquidationFeeRate == 0 ? 10 : _liquidationFeeRate;
+        return _liquidationFeeRate == 0 ? 1000 : _liquidationFeeRate;
     }
 
     /**
      * @notice Get the liquidation fee (in USD) for a position of a given size
-     * @dev    Fee = sizeDelta * liquidationFeeRate / BASIS_POINTS_DIVISOR.
+     * @dev    Fee = sizeDelta * liquidationFeeRate / LIQUIDATION_FEE_RATE_DIVISOR.
      *         The result is the larger of this calculated fee and the vault's base
      *         liquidation fee (vault.liquidationFeeUsd()), ensuring a minimum fee.
      * @param  _indexToken The index token of the position (auto-resolved to its underlying index token)
@@ -635,7 +643,7 @@ contract VaultUtils is Synchron, IEventStruct {
      */
     function getLiquidationFee(address _indexToken, address _collateralToken, uint256 _sizeDelta) public view returns(uint256, uint256) {
         uint256 _liquidationFeeRate = getLiquidationFeeRate(_indexToken);
-        uint256 _fee = _sizeDelta * _liquidationFeeRate / BASIS_POINTS_DIVISOR;
+        uint256 _fee = _sizeDelta * _liquidationFeeRate / LIQUIDATION_FEE_RATE_DIVISOR;
         
         uint256 _baseFee = vault.liquidationFeeUsd();
         _fee = _fee > _baseFee ? _fee : _baseFee;
@@ -883,4 +891,24 @@ contract VaultUtils is Synchron, IEventStruct {
         return dataReader().tokenBalances(_indexToken, _collateralToken);
     }
 
+    // ***********************************************************************************
+    /// @notice Record that a position was opened or increased, forwarded to TradingMining
+    /// @dev Vault only. Reverts when TradingMining is not wired instead of skipping: a silent skip
+    ///      would leave the hold record empty and quietly disable the short-hold guard for every
+    ///      position, which is far worse than failing the open.
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    function touchLastIncreaseTime(bytes32 _key) external {
+        _requireVault();
+        if(tradingMining == address(0)) revert("tradingMining err");
+        ITradingMining(tradingMining).touchLastIncreaseTime(_key);
+    }
+
+    /// @notice Drop the hold record of a closed position, forwarded to TradingMining
+    /// @dev Same wiring requirement as `touchLastIncreaseTime`.
+    /// @param _key Position identifier from `IVault.getPositionKey`
+    function clearLastIncreaseTime(bytes32 _key) external {
+        _requireVault();
+        if(tradingMining == address(0)) revert("tradingMining err");
+        ITradingMining(tradingMining).clearLastIncreaseTime(_key);
+    }
 }

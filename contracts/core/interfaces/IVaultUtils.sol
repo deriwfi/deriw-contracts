@@ -124,4 +124,8 @@ interface IVaultUtils is IEventStruct  {
     function guaranteedUsd(address _indexToken, address _collateralToken) external view returns(uint256 _guaranteedUsd);
 
     function tokenBalances(address _indexToken, address _collateralToken) external view returns(uint256 _tokenBalances);
+
+    function touchLastIncreaseTime(bytes32 _key) external;
+
+    function clearLastIncreaseTime(bytes32 _key) external;
 }
