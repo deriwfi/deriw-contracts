@@ -111,7 +111,6 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
     event RemoveWhitelist(address token); 
     event TransferFee(address token, address to, uint256 fee);
 
-
     constructor() {
         initialized = true;
     }
@@ -206,7 +205,7 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
                 _dataVale
         );
         _outboundTransfer(_token, _l2Token, _to, _amount, _fee);
-        
+
     }
 
     function withdrawEth(address destination) external payable nonReentrant() {
@@ -223,21 +222,17 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
         _outboundTransfer(address(0), address(0), destination, _amount, _fee);
     }
 
-
-
     function setFeeReceiver(address _feeReceiver) external onlyGov() {
         require(_feeReceiver != address(0), "_feeReceiver err");
 
         feeReceiver = _feeReceiver;
     }
 
-
     function setFeeRate(uint256 _rate) external onlyGov() {
         require(_rate <= 2000, "rate err");
 
         feeRate = _rate;
     }
-
 
     function setMinTokenFee(MinTokenFee[] memory mFee) public onlyGov() {
         uint256 len = mFee.length;
@@ -247,7 +242,6 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
         }
         emit SetMinTokenFee(mFee);
     }
-
 
     function setTokenRate(MinTokenFee[] memory mRate) public onlyGov() {
         uint256 len = mRate.length;
@@ -343,7 +337,6 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
         }
     }
 
-
     function getValue(address _token,  uint256 _amount) public view returns(uint256, uint256) {
         uint256 _rate = isSetRate[_token] ? tokenRate[_token] : feeRate;
         uint256 _fee = _amount * _rate / BASERATE;
@@ -353,7 +346,6 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
 
         return(_fee, _amount);
     }
-
 
     function getTotalDepositInfo(address token) external view returns(DepositInfo memory) {
         return totalDepositInfo[token];
@@ -426,7 +418,6 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
         return msg.sender;
     }
 
-
     function getWhitelistTokenLength() external view returns(uint256) {
         return whitelistToken.length();
     }
@@ -462,5 +453,50 @@ contract UserL3ToL2Router is Synchron, ReentrancyGuard {
 
         (bool success, ) = account.call{value : amount}("");
         require(success, "Transfer failed.");
+    }
+
+    // **************************************************************
+
+    /// @notice DerSwapPool allowed to bridge through this router
+    /// @dev Appended after every pre-existing variable: this contract is already live behind a
+    ///      proxy, so inserting a slot anywhere above would shift `tokenRate` and `isSetRate` and
+    ///      silently corrupt both
+    address public derSwapPool;
+
+    /// @notice Records the pool allowed to use `outboundTransferForPool`
+    /// @param derSwapPool Address of the DerSwapPool contract
+    event DerSwapPoolSet(address derSwapPool);
+
+    /// @notice Point the router at a different swap pool
+    /// @param _derSwapPool Address of the pool allowed to bridge
+    function setDerSwapPool(address _derSwapPool) external onlyGov {
+        require(_derSwapPool != address(0), "addr err");
+        derSwapPool = _derSwapPool;
+        emit DerSwapPoolSet(_derSwapPool);
+    }
+
+    /// @notice Bridge tokens on behalf of the swap pool
+    /// @dev The gateway only accepts calls from this router, so the pool has no direct route.
+    ///      Unlike the user facing entry point there is no signature, no fee and no per-user
+    ///      bookkeeping here: the pool already keeps its own redemption ledger.
+    /// @param _token Token held by the caller, pulled in before the bridge
+    /// @param _l2Token Its representation on the destination chain
+    /// @param _to Recipient on the destination chain
+    /// @param _amount Amount to bridge
+    function outboundTransferForPool(
+        address _token,
+        address _l2Token,
+        address _to,
+        uint256 _amount
+    ) external payable nonReentrant returns (bytes memory) {
+        require(msg.sender == derSwapPool, "pool err");
+        require(_token != address(0) && _l2Token != address(0) && _to != address(0), "addr err");
+        require(_amount > 0, "amount err");
+
+        IERC20(_token).safeTransferFrom(msg.sender, address(this), _amount);
+        IERC20(_token).safeApprove(address(gatewayRouter), 0);
+        IERC20(_token).safeApprove(address(gatewayRouter), _amount);
+
+        return gatewayRouter.outboundTransfer{ value: msg.value }(_l2Token, _to, _amount, "");
     }
 }
