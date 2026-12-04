@@ -63,4 +63,8 @@ interface ITradingMining {
     function touchLastIncreaseTime(bytes32 _key) external;
 
     function clearLastIncreaseTime(bytes32 _key) external;
+
+    /// @notice Cumulative DER actually paid out since deployment
+    /// @dev Monotonic, so the gap between two readings is exactly what was minted in between
+    function totalMintedDer() external view returns (uint256);
 }

@@ -1435,6 +1435,7 @@ contract TradingMining is Synchron {
             } else {
                 actual = payout;
                 IERC20(derToken).safeTransferFrom(derSource, _req.account, actual);
+                totalMintedDer += actual;
             }
         }
 
@@ -1549,6 +1550,9 @@ contract TradingMining is Synchron {
     ///      fallback. Declared after `minHoldTime` so the storage layout of an already deployed
     ///      proxy stays untouched.
     mapping(bytes32 => uint256) lastIncreaseTime;
+
+    /// @notice Cumulative DER actually paid out since deployment
+    uint256 public totalMintedDer;
 
     /// @notice Emitted when the minimum holding time of a pool is updated
     /// @param targetToken Main-pool targetToken
@@ -1668,5 +1672,30 @@ contract TradingMining is Synchron {
         if(v != 0) return (v, pos.lastIncreasedTime, pos.size);
 
         return (pos.lastIncreasedTime, pos.lastIncreasedTime, pos.size);
+    }
+
+    /// @notice Total DER supply the swap pool prices against (18 decimals), 7 billion
+    /// @dev Only used by `initTotalMintedDer` to derive how much had already been paid out
+    uint256 public constant INITIAL_DER_SUPPLY = 7000000000 * 1e18;
+
+    /// @notice Emitted once when the counter is seeded with mining that predates it
+    /// @param value Seeded figure, `initial supply - derSource balance` at the time of the call
+    event TotalMintedDerInitialized(uint256 value);
+
+    /// @notice Seed the counter with what was mined before this variable existed
+    /// @dev One-shot: callable only while the counter still reads zero. Everything mined from
+    ///      here on is added by `_mint`, which writes the same variable. The figure is derived
+    ///      from what `derSource` still holds: whatever left it has already been paid out
+    /// @return mined DER already paid out (18 decimals)
+    function initTotalMintedDer() external onlyGov returns (uint256 mined) {
+        require(totalMintedDer == 0, "already set");
+
+        uint256 remaining = IERC20(derToken).balanceOf(derSource);
+        require(remaining < INITIAL_DER_SUPPLY, "balance err");
+
+        mined = INITIAL_DER_SUPPLY - remaining;
+        totalMintedDer = mined;
+
+        emit TotalMintedDerInitialized(mined);
     }
 }

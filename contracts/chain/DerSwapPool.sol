@@ -7,194 +7,185 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "../upgradeability/Synchron.sol";
 import "../libraries/utils/ReentrancyGuard.sol";
 import "./interfaces/IPoolBridgeRouter.sol";
+import "../Pendant/interfaces/ITradingMining.sol";
 
 /// @title DerSwapPool
-/// @notice Epoch based DER/USDT redemption pool
+/// @notice DER / USDT redemption pool priced by a single rolling rate
 ///
-/// @dev Operators open an epoch by transferring the USDT that will fund the redemption. The DER
-///      minted during the period is not passed in: it is derived from the DER balance held by the
-///      pool address, see `openEpoch`. The rate is fixed for the whole epoch:
+/// @dev Operators call `updateSwapRate` to inject USDT and reprice the pool. The DER figure is
+///      never passed in: it is the gap between two readings of `ITradingMining.totalMintedDer()`,
+///      so whatever was mined since the last call is priced exactly once. The formula is
 ///
-///          quota_N = usdtDeposited_N + carry_{N-1}
-///          rate_N  = quota_N * 1e18 / derReported_N
-///          usdtOut = derIn * rate_N / 1e18
+///          quota   = availableUsdt + usdtDeposited
+///          rate    = quota * 1e18 / derAmount
+///          usdtOut = derIn * rate / 1e18
 ///
-///      Users redeem DER for USDT until the quota is exhausted, at which point the epoch closes
-///      and every remaining USDT is carried into the next one. Redemptions are gated by two
-///      independent switches, both of which must be off:
+///      Unspent quota carries over on its own. `availableUsdt` is only ever reduced by `swap`,
+///      so the next update starts from whatever is left plus the new deposit.
 ///
-///        - `paused`, set by an operator, for emergencies
-///        - `epochOpening`, held only during an `openEpoch` call
+///      An update with no new mining does not reprice: `updateSwapRate` emits `SwapRateSkipped`
+///      and leaves `rate`, `availableUsdt` and `lastMintedDer` untouched. An update funded with
+///      no new USDT still reprices against the carried quota, so `rate` only rounds to zero when
+///      there is no carry left to pay with either.
 ///
-///      DER received from users stays in this contract until the next `openEpoch` sweeps it
-///      cross chain through `UserL3ToL2Router`, which is deliberately not affected by `paused`.
+///      A zero rate is a legal state where nothing can be paid, and it ignores `_partial`: the
+///      whole request is taken into `pendingSweepDer` and leaves on the next bridge, which
+///      destroys that DER on purpose. `previewSwap` reports `(0, derIn, false)` for it, so
+///      `ok = false` never means "harmless" and never means "would revert" on its own
+///
+///      DER taken in by `swap` accumulates in `pendingSweepDer` and is bridged to `derBurner`
+///      during the next `updateSwapRate`. That transfer is wrapped in try/catch: a failing bridge
+///      emits `SweepFailed`, leaves the ledger untouched, and never stops the update. `sweepDer`
+///      exposes the same transfer as a standalone call.
 contract DerSwapPool is Synchron, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    /// @notice Fixed-point scale of the per-epoch `rate`
+    /// @notice Fixed-point scale of `rate`
     /// @dev The rate is expressed as "USDT base units per 1e18 DER", so USDT (6 decimals) and DER
-    ///      (18 decimals) can be multiplied through without an intermediate normalisation
+    ///      (18 decimals) multiply through without an intermediate normalisation
     uint256 public constant RATE_PRECISION = 1e18;
-
-    /// @notice DER the pool address starts with (18 decimals), 7 billion
-    /// @dev Used as the initial `lastSettledDer`, so the first epoch measures against the pool's
-    ///      opening balance. Must match the pool actually deployed
-    uint256 public constant DEFAULT_DER_SUPPLY = 7000000000 * 1e18;
 
     /// @notice Whether `initialize` has been called
     bool public initialized;
 
-    /// @notice Governance address, the only one allowed to reconfigure the contract
+    /// @notice Governance, may reconfigure every address and collect stranded ETH
     address public gov;
 
-    /// @notice DER token on this chain (18 decimals), the token users pay with
+    /// @notice DER users pay in (18 decimals)
     address public derToken;
 
-    /// @notice USDT token on this chain (6 decimals), the token users receive
+    /// @notice USDT users receive (6 decimals)
     address public usdt;
 
-    /// @notice DER representation on the destination chain, used when an epoch sweeps DER
+    /// @notice DER representation on the destination chain
     address public derL2Token;
 
-    /// @notice Router that bridges the swept DER
-    /// @dev Despite the name this holds a `UserL3ToL2Router` proxy, never an Arbitrum gateway. The
-    ///      gateway only accepts calls from that router, so the pool hands the DER over and lets
-    ///      the router forward it, see `IPoolBridgeRouter`
-    address public gatewayRouter;
+    /// @notice Bridge router, the only contract the gateway accepts calls from
+    /// @dev Despite the name this is a `UserL3ToL2Router` proxy, never an Arbitrum gateway
+    address public router;
 
-    /// @notice Address holding the unmined DER, read on every `openEpoch` through `balanceOf`
-    address public derPool;
-
-    /// @notice USDT source for every epoch, pulled by `openEpoch`
+    /// @notice USDT source for every `updateSwapRate`
+    /// @dev Whatever it holds is used, capped by the requested amount. It must approve this
+    ///      contract, otherwise the pull reverts inside the token
     address public buybackPool;
 
-    /// @notice Destination of the redeemed DER on the other chain
+    /// @notice Recipient of the redeemed DER on the destination chain
     address public derBurner;
 
-    /// @notice DER users redeemed that has not been swept yet
-    /// @dev Counts only what `swap` took in, never a transfer sent here directly. `_openEpoch`
-    ///      sweeps exactly this amount, so a surplus sent here on its own stays behind
-    uint256 public pendingSweepDer;
+    /// @notice Emission source whose cumulative counter prices each update
+    address public tradingMining;
 
-    /// @notice DER held by `derPool` when the current epoch opened
-    uint256 public lastSettledDer;
+    /// @notice USDT base units per 1e18 DER
+    /// @dev 0 before the first `updateSwapRate`, and a zero value can also be set on purpose:
+    ///      redemption then pays nothing, which burns the DER of anyone who calls `swap`
+    uint256 public rate;
 
-    /// @notice Epoch currently open for redemptions, 0 before the first `openEpoch`
-    uint256 public currentEpoch;
-
-    /// @notice USDT still redeemable in the current epoch, in USDT base units
+    /// @notice USDT still redeemable, including everything carried over from earlier updates
     uint256 public availableUsdt;
 
+    /// @notice `totalMintedDer` baseline the next update measures against
+    /// @dev Starts at 0, so the first `updateSwapRate` prices everything mined since the counter
+    ///      was deployed
+    uint256 public lastMintedDer;
+
+    /// @notice DER users redeemed that has not been swept yet
+    /// @dev Counts only what `swap` took in, never a transfer sent here directly. Both the
+    ///      automatic sweep and `sweepDer` move exactly this amount, so anything sent to the
+    ///      contract on its own stays behind
+    uint256 public pendingSweepDer;
+
     /// @notice Operator controlled switch. While true no redemption is accepted
+    /// @dev Does not affect `updateSwapRate` or `sweepDer`: pausing redemptions must never block
+    ///      the only route back to a working pool
     bool public paused;
 
-    /// @notice Held for the duration of an `openEpoch` call, blocks redemption regardless of `paused`
-    bool public epochOpening;
-
-    /// @notice Operators allowed to call `openEpoch` and `setPaused`
+    /// @notice Operators allowed to call `updateSwapRate` and `setPaused`
     mapping(address => bool) public isOperator;
 
-    /// @dev Epoch number => snapshot, read it through `getEpochInfo`
-    mapping(uint256 => EpochInfo) internal epochInfo;
+    /// @notice Cumulative DER each account has redeemed
+    mapping(address => uint256) public userSwapped;
 
-    /// @notice Epoch number => user => DER redeemed in that epoch
-    mapping(uint256 => mapping(address => uint256)) public userSwapped;
+    error NoPermission();
+    error OperatorErr();
+    error HasInitialized();
+    error AddrErr();
+    error BuybackPoolErr();
+    error DerBurnerErr();
+    error UsdtDepositedErr();
+    error NothingToSweep();
+    error DerBalanceErr();
+    error SwapDisabled();
+    error AmountErr();
+    error AmountTooSmall();
+    error InsufficientQuota();
+    error ToErr();
+    error NoEth();
+    error EthTransferErr();
+    error AccountErr();
 
-    /// @notice Per-epoch accounting snapshot
-    /// @dev Field order is part of the storage layout. Appending is the only safe change
-    /// @param epoch Epoch number, matches the mapping key
-    /// @param derReported DER minted during the period, derived from the pool balance
-    ///        (18 decimals)
-    /// @param usdtDeposited USDT transferred in by the operator for this epoch (6 decimals)
-    /// @param carryIn USDT carried over from the previous epoch (6 decimals)
-    /// @param quota Total redeemable USDT for this epoch, `usdtDeposited + carryIn` (6 decimals)
-    /// @param rate Redemption rate of this epoch, `quota * RATE_PRECISION / derReported`
-    /// @param derSwapped DER redeemed by users so far (18 decimals)
-    /// @param usdtSwapped USDT paid out so far (6 decimals)
-    /// @param carryOut USDT left when the epoch closed, copied from `availableUsdt` (6 decimals)
-    /// @param startedAt Block timestamp the epoch opened at
-    /// @param closedAt Block timestamp the epoch closed at, 0 while still open
-    /// @param derPoolBefore Pool DER balance when the previous epoch opened
-    /// @param derPoolAfter Pool DER balance when this epoch opened
-    struct EpochInfo {
-        uint256 epoch;
-        uint256 derReported;
-        uint256 usdtDeposited;
-        uint256 carryIn;
-        uint256 quota;
-        uint256 rate;
-        uint256 derSwapped;
-        uint256 usdtSwapped;
-        uint256 carryOut;
-        uint256 startedAt;
-        uint256 closedAt;
-        uint256 derPoolBefore;
-        uint256 derPoolAfter;
-    }
-
+    /// @notice Emitted once from `initialize`, carrying the full wiring in one record
     event Initialized(
         address derToken,
         address usdt,
-        address gatewayRouter,
+        address router,
         address derL2Token,
-        address derPool,
         address buybackPool,
-        address derBurner
+        address derBurner,
+        address tradingMining
     );
     event GovSet(address gov);
     event OperatorSet(address indexed operator, bool allowed);
+    event PausedSet(bool paused);
+
     /// @notice Records a new bridge router, always a `UserL3ToL2Router` proxy
     /// @param router Address of the router the pool now bridges through
-    event GatewayRouterSet(address router);
-    /// @notice Records the emission pool and the opening snapshot. Emitted once, from `initialize`
-    /// @param derPool Address holding the unmined DER
-    /// @param settledDer Initial `lastSettledDer`, always `DEFAULT_DER_SUPPLY`
-    event DerPoolSet(address derPool, uint256 settledDer);
-    /// @notice Records the USDT funding source used by `openEpoch`
+    event RouterSet(address router);
+
+    /// @notice Records the USDT funding source used by `updateSwapRate`
+    /// @dev Only emitted from the setter, the initial value travels inside `Initialized`
     /// @param buybackPool Address the USDT is pulled from
     event BuybackPoolSet(address buybackPool);
-    /// @notice Records where redeemed DER is bridged when an epoch opens
+
+    /// @notice Records where the redeemed DER is bridged to
+    /// @dev Only emitted from the setter, the initial value travels inside `Initialized`
     /// @param derBurner Destination address on the other chain
     event DerBurnerSet(address derBurner);
+
+    /// @notice Emitted whenever the rate is updated
+    /// @param derAmount DER mined since the previous update, the figure the rate came from
+    /// @param usdtDeposited USDT actually pulled from `buybackPool`, capped by what it held
+    /// @param quota Total redeemable USDT after the pull, including the carried amount
+    /// @param rate New redemption rate, scaled by `RATE_PRECISION`
+    event SwapRateUpdated(uint256 derAmount, uint256 usdtDeposited, uint256 quota, uint256 rate);
+
+    /// @notice Emitted when nothing was mined since the previous update, the rate is left alone
+    event SwapRateSkipped();
+
+    /// @notice Emitted on every redemption
+    /// @param user Account that paid the DER
+    /// @param derIn DER actually taken, which is less than requested when the quota ran short
+    /// @param usdtOut USDT paid out (6 decimals), 0 when the rate is 0
+    /// @param rate Rate the swap was priced at
+    event Swapped(address indexed user, uint256 derIn, uint256 usdtOut, uint256 rate);
+
+    /// @notice Emitted when the pending DER actually left the contract
+    /// @param to Destination on the other chain, always `derBurner`
+    /// @param amount DER bridged (18 decimals)
+    event DerSwept(address indexed to, uint256 amount);
+
+    /// @notice Emitted when the automatic sweep could not run, the update still goes through
+    /// @param amount DER that stayed on this contract, `pendingSweepDer` is unchanged
+    event SweepFailed(uint256 amount);
+
+    /// @notice Records a manual rebase of `lastMintedDer`, see `resyncMinted`
+    /// @param oldValue Baseline before the rebase
+    /// @param newValue Baseline after the rebase
+    event MintedResynced(uint256 oldValue, uint256 newValue);
+
     /// @notice Records an ETH withdrawal, see `sweepEth`
     /// @param to Recipient of the balance
     /// @param amount ETH transferred
     event EthSwept(address indexed to, uint256 amount);
-    /// @notice Records a manual rebase of `lastSettledDer`, see `resyncDerSnapshot`
-    /// @param oldValue Snapshot before the rebase
-    /// @param newValue Snapshot after the rebase
-    event DerSnapshotResynced(uint256 oldValue, uint256 newValue);
-    event PausedSet(bool paused);
-    /// @notice True when an `openEpoch` call starts, false when it returns
-    event EpochOpeningSet(bool epochOpening);
-    event EpochOpened(uint256 indexed epoch, EpochInfo info);
-    event EpochClosed(uint256 indexed epoch, uint256 carryOut);
-    event Swapped(
-        uint256 indexed epoch,
-        address indexed user,
-        uint256 derIn,
-        uint256 usdtOut,
-        uint256 rate
-    );
-    /// @notice Emitted when an epoch sweeps the redeemed DER out
-    /// @param from Operator that opened the epoch, the caller the sweep runs under
-    /// @param to Destination address on the other chain, always `derBurner`
-    /// @param amount DER swept (18 decimals)
-    /// @param l2Token DER representation on the destination chain
-    event DerBridged(address indexed from, address indexed to, uint256 amount, address l2Token);
-
-    /// @notice Emitted whenever an epoch opens, so the minted figure can be followed without
-    ///         decoding the full `EpochInfo`
-    /// @param epoch Epoch the reading belongs to
-    /// @param derPoolBefore Pool balance carried in from the previous epoch opening
-    /// @param derPoolAfter Pool balance read while opening this epoch
-    /// @param derReported Difference, i.e. the DER minted during the period
-    event DerSettled(
-        uint256 indexed epoch,
-        uint256 derPoolBefore,
-        uint256 derPoolAfter,
-        uint256 derReported
-    );
 
     /// @dev Marks the implementation contract as initialised so it can never be taken over. The
     ///      proxy keeps its own storage, where `initialized` stays false until `initialize` runs
@@ -203,437 +194,353 @@ contract DerSwapPool is Synchron, ReentrancyGuard {
     }
 
     modifier onlyGov() {
-        if(msg.sender != gov) revert("no permission");
+        if (msg.sender != gov) revert NoPermission();
         _;
     }
 
     modifier onlyOperator() {
-        if(!isOperator[msg.sender]) revert("operator err");
-        _;
-    }
-
-    /// @notice Redemption gate: both switches must be off
-    modifier canSwap() {
-        if(paused || epochOpening) revert("swap disabled");
+        if (!isOperator[msg.sender]) revert OperatorErr();
         _;
     }
 
     /// @notice One time initialiser, callable through the proxy only
-    /// @dev The implementation contract sets `initialized` in its constructor, so it can never be
-    ///      initialised directly
+    /// @dev `lastMintedDer` is deliberately left at 0: anchoring it here would make the first
+    ///      `updateSwapRate` see no new mining and skip pricing with `SwapRateSkipped`
     /// @param _derToken DER token on this chain
     /// @param _usdt USDT token on this chain
-    /// @param _gatewayRouter `UserL3ToL2Router` proxy, not an Arbitrum gateway; the sweep fails
-    ///        with a missing selector if an actual gateway is passed here
+    /// @param _router Router that bridges the swept DER, see `IPoolBridgeRouter`
     /// @param _derL2Token DER representation on the destination chain
-    /// @param _derPool Address holding the unmined DER, read on every `openEpoch`
-    /// @param _buybackPool USDT funding source for every epoch, must not be this contract
-    /// @param _derBurner Recipient of the redeemed DER when an epoch opens
+    /// @param _buybackPool USDT funding source, must not be this contract
+    /// @param _derBurner Recipient of the redeemed DER, must not be this contract
+    /// @param _tradingMining Emission source, read for its cumulative counter
     function initialize(
         address _derToken,
         address _usdt,
-        address _gatewayRouter,
+        address _router,
         address _derL2Token,
-        address _derPool,
         address _buybackPool,
-        address _derBurner
+        address _derBurner,
+        address _tradingMining
     ) external {
-        if(initialized) revert("has initialized");
-        if(
+        if (initialized) revert HasInitialized();
+        if (
             _derToken == address(0) ||
             _usdt == address(0) ||
-            _gatewayRouter == address(0) ||
+            _router == address(0) ||
             _derL2Token == address(0) ||
-            _derPool == address(0) ||
             _buybackPool == address(0) ||
-            _derBurner == address(0)
-        ) revert("addr err");
-        // Both would make `balanceOf(derPool)` meaningless: the token reads its own total supply,
-        // this contract reads the DER users redeemed in, and either trips `der increased` at once
-        if(_derPool == address(this)) revert("derPool err");
-        if(_derPool == _derToken) revert("derPool err");
-        if(_buybackPool == address(this)) revert("buybackPool err");
+            _derBurner == address(0) ||
+            _tradingMining == address(0)
+        ) revert AddrErr();
+        if (_buybackPool == address(this)) revert BuybackPoolErr();
+        if (_derBurner == address(this)) revert DerBurnerErr();
 
         initialized = true;
         gov = msg.sender;
         derToken = _derToken;
         usdt = _usdt;
-        gatewayRouter = _gatewayRouter;
+        router = _router;
         derL2Token = _derL2Token;
-        derPool = _derPool;
         buybackPool = _buybackPool;
         derBurner = _derBurner;
-        lastSettledDer = DEFAULT_DER_SUPPLY;
+        tradingMining = _tradingMining;
 
-        emit Initialized(_derToken, _usdt, _gatewayRouter, _derL2Token, _derPool, _buybackPool, _derBurner);
-        emit DerPoolSet(_derPool, DEFAULT_DER_SUPPLY);
+        emit Initialized(
+            _derToken, _usdt, _router, _derL2Token,
+            _buybackPool, _derBurner, _tradingMining
+        );
     }
 
-    // *******************************************************************************************
-    // Operator entry points
-    // *******************************************************************************************
-
-    /// @notice Close the running epoch, sweep the redeemed DER out, pull USDT from the buyback
-    ///         pool and open the next epoch
-    /// @dev The DER figure is derived from the pool balance, not passed in: the gap between the
-    ///      stored snapshot and `IERC20(derToken).balanceOf(derPool)` is what was minted during the
-    ///      period
+    /// @notice Reprice the pool, sweep the backlog and pull USDT from the buyback pool
+    /// @dev The pull is capped by what `buybackPool` actually holds: asking for more than it has
+    ///      prices the update against the smaller figure instead of reverting. An update funded
+    ///      with no new USDT still reprices against the carried quota, so the rate only rounds to
+    ///      zero when nothing is left to pay with
     ///
-    ///      Before opening, whatever DER users redeemed (`pendingSweepDer`) is bridged to
-    ///      `derBurner`. That call consumes `msg.value`, so the caller must attach enough ETH for
-    ///      the gateway retryable ticket. When nothing is pending, no ETH is spent and the value
-    ///      stays on this contract until `sweepEth` collects it
-    /// @param _usdtDeposited USDT to fund this epoch (6 decimals), pulled from `buybackPool`
-    function openEpoch(uint256 _usdtDeposited)
+    ///      An update with no new mining does not reprice at all: `SwapRateSkipped` is emitted and
+    ///      `rate`, `availableUsdt` and `lastMintedDer` are all left untouched
+    ///
+    ///      `msg.value` is the bridge fee. It is consumed only when there is DER to sweep; with
+    ///      an empty backlog the attached ETH stays here until `sweepEth` collects it
+    /// @param _usdtDeposited USDT to add to the quota (6 decimals), capped by the pool balance
+    function updateSwapRate(uint256 _usdtDeposited)
         external
         payable
         onlyOperator
         nonReentrant
     {
-        epochOpening = true;
-        emit EpochOpeningSet(true);
+        if (_usdtDeposited == 0) revert UsdtDepositedErr();
 
-        _openEpoch(_usdtDeposited);
+        uint256 minted = ITradingMining(tradingMining).totalMintedDer();
+        if (minted <= lastMintedDer) {
+            _trySweep();
+            emit SwapRateSkipped();
+            return;
+        }
+        uint256 derAmount = minted - lastMintedDer;
 
-        epochOpening = false;
-        emit EpochOpeningSet(false);
+        uint256 held = IERC20(usdt).balanceOf(buybackPool);
+        uint256 deposit = _usdtDeposited > held ? held : _usdtDeposited;
+
+        uint256 quota = availableUsdt + deposit;
+
+        // A zero deposit only matters when there is no carry either: the rate then rounds to zero
+        // because the quota is empty, not because the deposit was refused
+        uint256 newRate = quota * RATE_PRECISION / derAmount;
+
+        lastMintedDer = minted;
+        rate = newRate;
+        availableUsdt = quota;
+
+        if (deposit != 0) {
+            IERC20(usdt).safeTransferFrom(buybackPool, address(this), deposit);
+        }
+
+        _trySweep();
+
+        emit SwapRateUpdated(derAmount, deposit, quota, newRate);
+    }
+
+    /// @notice Redeem DER for USDT at the current rate
+    /// @dev `_partial` picks between the two fill modes. True fills as much as the quota allows
+    ///      and only pulls the DER that payout covers, leaving the rest with the caller. False
+    ///      requires the whole request to fit and reverts with `InsufficientQuota` otherwise
+    ///
+    ///      A zero rate is the exception and ignores `_partial`: nothing can be paid, so the whole
+    ///      request is taken and added to `pendingSweepDer`, which only leaves for the destination
+    ///      chain on the next `updateSwapRate` or `sweepDer`. Both modes destroy that DER, which
+    ///      is intentional; `previewSwap` reports the same figure for either mode
+    /// @param _derAmount DER the caller is willing to redeem (18 decimals)
+    /// @param _partial True to accept a smaller fill, false to require the full amount
+    /// @return usdtOut USDT paid out (6 decimals)
+    function swap(uint256 _derAmount, bool _partial)
+        external
+        nonReentrant
+        returns (uint256 usdtOut)
+    {
+        if (paused) revert SwapDisabled();
+        if (_derAmount == 0) revert AmountErr();
+
+        uint256 currentRate = rate;
+        uint256 quota = availableUsdt;
+
+        uint256 derCost;
+        bool filled;
+        (usdtOut, derCost, filled) = _quote(_derAmount, currentRate, quota, _partial);
+
+        if (!filled) revert InsufficientQuota();
+        if (derCost == 0) revert AmountTooSmall();
+
+        availableUsdt = quota - usdtOut;
+        pendingSweepDer += derCost;
+        userSwapped[msg.sender] += derCost;
+
+        IERC20(derToken).safeTransferFrom(msg.sender, address(this), derCost);
+        if (usdtOut != 0) {
+            IERC20(usdt).safeTransfer(msg.sender, usdtOut);
+        }
+
+        emit Swapped(msg.sender, derCost, usdtOut, currentRate);
+    }
+
+    /// @notice Bridge the backlog without repricing
+    /// @dev Callable by governance or any operator, since clearing the backlog should not require
+    ///      the same permission as repricing
+    ///
+    ///      Unlike the sweep inside `updateSwapRate`, this path does not swallow a failure: a
+    ///      router revert is bubbled up as is, and a balance below `pendingSweepDer` reverts with
+    ///      `DerBalanceErr`. Either way `pendingSweepDer` stays untouched, so the caller sees the
+    ///      real reason instead of a quiet `SweepFailed`. `msg.value` must cover the gateway
+    ///      retryable ticket
+    function sweepDer() external payable nonReentrant {
+        if (msg.sender != gov && !isOperator[msg.sender]) revert NoPermission();
+
+        uint256 amount = pendingSweepDer;
+        if (amount == 0) revert NothingToSweep();
+
+        _sweep(amount, true);
     }
 
     /// @notice Pause or resume redemptions
-    /// @dev Does not affect `openEpoch`: pausing redemptions must never block the only route back
-    ///      to a working pool
     /// @param _paused True to block redemptions
     function setPaused(bool _paused) external onlyOperator {
         paused = _paused;
         emit PausedSet(_paused);
     }
 
-    // *******************************************************************************************
-    // User entry points
-    // *******************************************************************************************
-
-    /// @notice Redeem DER for USDT at the current epoch rate
-    /// @dev Reverts whole when the request does not fit the remaining quota, size it with
-    ///      `previewSwap`
-    /// @param _derAmount DER to redeem (18 decimals)
-    /// @return usdtOut USDT paid out (6 decimals)
-    function swap(uint256 _derAmount)
-        external
-        canSwap
-        nonReentrant
-        returns (uint256 usdtOut)
-    {
-        uint256 epoch = currentEpoch;
-        if(epoch == 0) revert("no epoch");
-
-        EpochInfo storage info = epochInfo[epoch];
-        if(info.closedAt != 0) revert("epoch closed");
-        if(_derAmount == 0) revert("amount err");
-
-        uint256 rate = info.rate;
-        usdtOut = _derAmount * rate / RATE_PRECISION;
-        if(usdtOut == 0) revert("amount too small");
-        if(usdtOut > availableUsdt) revert("insufficient quota");
-
-        info.derSwapped += _derAmount;
-        info.usdtSwapped += usdtOut;
-        userSwapped[epoch][msg.sender] += _derAmount;
-        pendingSweepDer += _derAmount;
-        availableUsdt -= usdtOut;
-
-        IERC20(derToken).safeTransferFrom(msg.sender, address(this), _derAmount);
-        IERC20(usdt).safeTransfer(msg.sender, usdtOut);
-
-        emit Swapped(epoch, msg.sender, _derAmount, usdtOut, rate);
-
-        if(availableUsdt == 0) {
-            _closeEpoch(epoch);
-        }
-    }
-
-    // *******************************************************************************************
-    // Governance
-    // *******************************************************************************************
-
     /// @notice Grant or revoke an operator
     /// @param _operator Address to update
     /// @param _allowed True to allow, false to revoke
     function setOperator(address _operator, bool _allowed) external onlyGov {
-        if(_operator == address(0)) revert("operator err");
+        if (_operator == address(0)) revert OperatorErr();
         isOperator[_operator] = _allowed;
         emit OperatorSet(_operator, _allowed);
     }
 
     /// @notice Point the pool at a different bridge router
-    /// @dev Expects a `UserL3ToL2Router` proxy, not an Arbitrum gateway address
     /// @param _router New router address, must implement `IPoolBridgeRouter`
-    function setGatewayRouter(address _router) external onlyGov {
-        if(_router == address(0)) revert("addr err");
-        gatewayRouter = _router;
-        emit GatewayRouterSet(_router);
+    function setRouter(address _router) external onlyGov {
+        if (_router == address(0)) revert AddrErr();
+        router = _router;
+        emit RouterSet(_router);
     }
 
-    /// @notice Point epoch funding at a different USDT source
-    /// @dev The new source must approve this contract before the next `openEpoch`
+    /// @notice Point the USDT source at a different address
+    /// @dev The new source must approve this contract before the next `updateSwapRate`
     /// @param _buybackPool Address holding the USDT, must not be this contract
     function setBuybackPool(address _buybackPool) external onlyGov {
-        if(_buybackPool == address(0) || _buybackPool == address(this)) revert("addr err");
+        if (_buybackPool == address(0) || _buybackPool == address(this)) revert AddrErr();
         buybackPool = _buybackPool;
         emit BuybackPoolSet(_buybackPool);
     }
 
     /// @notice Point the DER sweep at a different destination
-    /// @param _derBurner Recipient on the other chain
+    /// @param _derBurner Recipient on the other chain, must not be this contract
     function setDerBurner(address _derBurner) external onlyGov {
-        if(_derBurner == address(0)) revert("addr err");
+        if (_derBurner == address(0) || _derBurner == address(this)) revert AddrErr();
         derBurner = _derBurner;
         emit DerBurnerSet(_derBurner);
     }
 
-    /// @notice Collect ETH held by this contract
-    /// @dev ETH arrives three ways: `openEpoch` carries a value for the DER sweep and keeps it
-    ///      when nothing is pending, the gateway refunds unused submission cost, and anyone can
-    ///      send ETH here directly. This function and `receive` are the only two ways it moves
-    /// @param _to Recipient of the balance
-    function sweepEth(address _to) external onlyGov nonReentrant {
-        if(_to == address(0)) revert("to err");
-        uint256 balance = address(this).balance;
-        if(balance == 0) revert("no eth");
-        (bool ok, ) = _to.call{ value: balance }("");
-        if(!ok) revert("eth transfer err");
+    /// @notice Rebase `lastMintedDer` onto the current counter reading
+    /// @dev Recovery path only. Advancing the baseline leaves everything mined since the previous
+    ///      update unpriced, because the counter alone cannot tell "not yet sold" from "should be
+    ///      skipped"
+    /// @return The baseline after the rebase
+    function resyncMinted() external onlyGov returns (uint256) {
+        uint256 current = ITradingMining(tradingMining).totalMintedDer();
+        uint256 old = lastMintedDer;
+        lastMintedDer = current;
 
-        emit EthSwept(_to, balance);
+        emit MintedResynced(old, current);
+
+        return current;
     }
 
-    /// @notice Accepts ETH from the gateway refund and from direct transfers
-    receive() external payable { }
+    /// @notice Collect ETH held by this contract
+    /// @param _to Recipient of the balance
+    function sweepEth(address _to) external onlyGov nonReentrant {
+        if (_to == address(0)) revert ToErr();
+        uint256 balance = address(this).balance;
+        if (balance == 0) revert NoEth();
 
-    /// @notice Rebase `lastSettledDer` onto the pool's current balance
-    /// @dev Recovery path for the one case `openEpoch` cannot resolve: a transfer into `derPool`
-    ///      raises the balance, and every later `openEpoch` reverts with `der increased`.
-    ///
-    ///      Realigning leaves whatever was mined since the previous epoch opening unpriced,
-    ///      because the two causes cannot be told apart from a balance alone. Only call it when
-    ///      the pool is stuck, never during a period that has real mining to account for.
-    /// @return newValue The snapshot after the rebase
-    function resyncDerSnapshot() external onlyGov returns (uint256 newValue) {
-        if(derPool == address(0)) revert("derPool err");
+        (bool ok, ) = _to.call{ value: balance }("");
+        if (!ok) revert EthTransferErr();
 
-        uint256 oldValue = lastSettledDer;
-        newValue = IERC20(derToken).balanceOf(derPool);
-        lastSettledDer = newValue;
-
-        emit DerSnapshotResynced(oldValue, newValue);
+        emit EthSwept(_to, balance);
     }
 
     /// @notice Transfer governance
     /// @param _gov New governance address
     function setGov(address _gov) external onlyGov {
-        if(_gov == address(0)) revert("account err");
+        if (_gov == address(0)) revert AccountErr();
         gov = _gov;
         emit GovSet(_gov);
     }
 
-    // *******************************************************************************************
-    // Views
-    // *******************************************************************************************
+    /// @notice Accepts ETH from the gateway refund and from direct transfers
+    receive() external payable { }
 
-    /// @notice Whether `swap` would currently be accepted
-    function isSwapEnabled() public view returns (bool) {
-        return !paused && !epochOpening && currentEpoch != 0
-            && epochInfo[currentEpoch].closedAt == 0;
+    /// @notice Whether `swap` would currently pay something out
+    /// @dev Coarse: a quota too small to buy one unit still reads true. A zero rate reads false
+    function isSwapEnabled() external view returns (bool) {
+        return !paused && rate > 0 && availableUsdt > 0;
     }
 
-    /// @notice Both redemption switches, so callers can tell which one is holding
-    /// @return _paused Operator switch
-    /// @return _epochOpening True while an epoch is being opened
-    function getPauseState() external view returns (bool _paused, bool _epochOpening) {
-        return (paused, epochOpening);
-    }
-
-    /// @notice Snapshot of one epoch
-    /// @param _epoch Epoch number, 0 returns a zeroed record
-    /// @return The stored `EpochInfo`
-    function getEpochInfo(uint256 _epoch) external view returns (EpochInfo memory) {
-        return epochInfo[_epoch];
-    }
-
-    /// @notice Snapshot of the epoch currently open for redemptions
-    /// @return The `EpochInfo` of `currentEpoch`, zeroed before the first `openEpoch`
-    function getCurrentEpochInfo() external view returns (EpochInfo memory) {
-        return epochInfo[currentEpoch];
-    }
-
-    /// @notice Number of epochs opened so far
-    /// @return The highest epoch number written
-    function getEpochCount() external view returns (uint256) {
-        return currentEpoch;
-    }
-
-    /// @notice Page through the epoch history
-    /// @dev Both bounds are clamped instead of reverting, `_limit` before it is added to `_from` so
-    ///      a caller passing `type(uint256).max` cannot overflow the offset arithmetic
-    /// @param _from First epoch number to return, 1-based; 0 is treated as 1
-    /// @param _limit Maximum number of records to return
-    /// @return list Epochs in ascending order, may be shorter than `_limit`
-    function getEpochs(uint256 _from, uint256 _limit)
-        external
-        view
-        returns (EpochInfo[] memory list)
-    {
-        uint256 last = currentEpoch;
-        if(_from == 0) _from = 1;
-        if(_from > last || _limit == 0) return new EpochInfo[](0);
-
-        uint256 remaining = last - _from + 1;
-        if(_limit > remaining) _limit = remaining;
-
-        list = new EpochInfo[](_limit);
-        for(uint256 i = 0; i < _limit; i++) {
-            list[i] = epochInfo[_from + i];
-        }
-    }
-
-    /// @notice Quote a redemption against the current epoch
-    /// @dev `ok` covers everything `swap` checks, plus a zero-rate and an overflow guard, so a
-    ///      caller can branch on one boolean
-    /// @param _derAmount DER the caller intends to redeem (18 decimals)
+    /// @notice Quote a redemption against the current rate
+    /// @dev `derCost` can be below `_derAmount` when the quota runs short. With `_partial` false,
+    ///      `ok` is false whenever the full request does not fit. At a zero rate nothing is paid
+    ///      and the whole request would be taken in either mode, so `derCost` mirrors `swap` and
+    ///      reports `_derAmount` there
+    /// @param _derAmount DER the caller is willing to redeem (18 decimals)
+    /// @param _partial True to accept a smaller fill, false to require the full amount
     /// @return usdtOut USDT that would be paid out (6 decimals)
-    /// @return ok True when `swap(_derAmount)` would succeed
-    function previewSwap(uint256 _derAmount)
+    /// @return derCost DER that would actually be taken (18 decimals)
+    /// @return ok True only when `swap` with the same `_partial` would pay something out. False
+    ///         means "no USDT in return", NOT "safe to call": at a zero rate `swap` still
+    ///         succeeds, takes the whole request and pays 0, which destroys the caller's DER.
+    ///         False also covers paused, a quote too small to pay one unit, and `_partial` false
+    ///         with a quota that cannot cover the request
+    function previewSwap(uint256 _derAmount, bool _partial)
         external
         view
-        returns (uint256 usdtOut, bool ok)
+        returns (uint256 usdtOut, uint256 derCost, bool ok)
     {
-        if(_derAmount == 0) return (0, false);
+        if (_derAmount == 0 || paused) return (0, 0, false);
 
-        uint256 epoch = currentEpoch;
-        if(epoch == 0) return (0, false);
-
-        uint256 rate = epochInfo[epoch].rate;
-        if(rate == 0) return (0, false);
-
-        // Guard the multiply instead of letting an oversized probe panic the call
-        if(_derAmount > type(uint256).max / rate) return (0, false);
-
-        usdtOut = _derAmount * rate / RATE_PRECISION;
-        ok = usdtOut > 0 && usdtOut <= availableUsdt && isSwapEnabled();
-    }
-
-    // *******************************************************************************************
-    // Internals
-    // *******************************************************************************************
-
-    /// @dev Open the next epoch. Every check lives here so `openEpoch` can release
-    ///      `epochOpening` unconditionally on the success path
-    /// @param _usdtDeposited USDT funding this epoch (6 decimals)
-    function _openEpoch(uint256 _usdtDeposited) internal {
-        if(derPool == address(0)) revert("derPool err");
-        if(_usdtDeposited == 0) revert("usdtDeposited err");
-
-        uint256 _derPoolBefore = lastSettledDer;
-        uint256 _derPoolAfter = IERC20(derToken).balanceOf(derPool);
-        if(_derPoolAfter > _derPoolBefore) revert("der increased");
-
-        uint256 _derReported = _derPoolBefore - _derPoolAfter;
-        if(_derReported == 0) revert("no der mined");
-
-        // Price the epoch before touching the previous one: a rejected epoch should not pay for
-        // closing it. The carry comes from `availableUsdt`, which already tracks what is left of
-        // the previous epoch and equals the `carryOut` `_closeEpoch` is about to write
-        uint256 previous = currentEpoch;
-        uint256 _carryIn = previous == 0 ? 0 : availableUsdt;
-        uint256 _quota = _carryIn + _usdtDeposited;
-        uint256 _rate = _quota * RATE_PRECISION / _derReported;
-        if(_rate == 0) revert("rate too small");
-
-        lastSettledDer = _derPoolAfter;
-        if(previous != 0) {
-            _closeEpoch(previous);
+        uint256 currentRate = rate;
+        if (currentRate != 0 && _derAmount > type(uint256).max / currentRate) {
+            return (0, 0, false);
         }
 
-        // Every cheap check first, so a doomed call fails before paying for the gateway round trip
-        if(IERC20(usdt).balanceOf(buybackPool) < _usdtDeposited) revert("buyback balance err");
-        if(IERC20(usdt).allowance(buybackPool, address(this)) < _usdtDeposited) {
-            revert("buyback allowance err");
-        }
+        bool filled;
+        (usdtOut, derCost, filled) = _quote(_derAmount, currentRate, availableUsdt, _partial);
 
-        uint256 _pendingDer = pendingSweepDer;
-        if(_pendingDer != 0) {
-            // The ledger decides the amount, never the balance: only DER that users redeemed in
-            // may leave, so a surplus stays here untouched. A balance below the ledger means DER
-            // left without going through `swap`, which must not be papered over
-            if(IERC20(derToken).balanceOf(address(this)) < _pendingDer) revert("der balance err");
-            _bridgeDer(derBurner, _pendingDer);
-        }
-        pendingSweepDer = 0;
-
-        IERC20(usdt).safeTransferFrom(buybackPool, address(this), _usdtDeposited);
-
-        currentEpoch = previous + 1;
-        availableUsdt = _quota;
-
-        EpochInfo memory info = EpochInfo({
-            epoch: currentEpoch,
-            derReported: _derReported,
-            usdtDeposited: _usdtDeposited,
-            carryIn: _carryIn,
-            quota: _quota,
-            rate: _rate,
-            derSwapped: 0,
-            usdtSwapped: 0,
-            carryOut: 0,
-            startedAt: block.timestamp,
-            closedAt: 0,
-            derPoolBefore: _derPoolBefore,
-            derPoolAfter: _derPoolAfter
-        });
-        epochInfo[currentEpoch] = info;
-
-        emit DerSettled(currentEpoch, _derPoolBefore, _derPoolAfter, _derReported);
-        emit EpochOpened(currentEpoch, info);
+        ok = filled && usdtOut > 0 && derCost > 0;
     }
 
-    /// @dev Close the running epoch and freeze what is left of its quota for the next one
-    /// @param _epoch Epoch to close, must be `currentEpoch`; already closed epochs are left untouched
-    function _closeEpoch(uint256 _epoch) internal {
-        // `carryOut` is copied from the global cursor, so a wrong epoch would write this epoch's
-        // balance into a historical record and mark it closed at the wrong time
-        if(_epoch != currentEpoch) revert("epoch err");
+    /// @dev Quote shared by `swap` and `previewSwap`, so both price a request the same way
+    /// @param _derAmount DER the caller is willing to redeem (18 decimals)
+    /// @param _currentRate `rate` read by the caller
+    /// @param _availableUsdt `availableUsdt` read by the caller
+    /// @param _partial True to accept a smaller fill, false to require the full amount
+    /// @return usdtOut USDT that would be paid out (6 decimals)
+    /// @return derCost DER that would actually be taken (18 decimals)
+    /// @return filled False only when `_partial` is false and the quota cannot cover the request
+    function _quote(
+        uint256 _derAmount,
+        uint256 _currentRate,
+        uint256 _availableUsdt,
+        bool _partial
+    ) internal pure returns (uint256 usdtOut, uint256 derCost, bool filled) {
+        // A zero rate pays nothing and takes everything, in either fill mode
+        if (_currentRate == 0) return (0, _derAmount, true);
 
-        EpochInfo storage info = epochInfo[_epoch];
-        if(info.closedAt != 0) return;
+        uint256 wanted = _derAmount * _currentRate / RATE_PRECISION;
+        usdtOut = wanted > _availableUsdt ? _availableUsdt : wanted;
+        derCost = usdtOut == 0 ? 0 : usdtOut * RATE_PRECISION / _currentRate;
 
-        info.closedAt = block.timestamp;
-        // `availableUsdt` is the single source of the remaining quota: `swap` and `_openEpoch`
-        // both keep it in step with `quota - usdtSwapped`, so the record copies from it instead of
-        // recomputing the same figure from two fields
-        info.carryOut = availableUsdt;
-
-        emit EpochClosed(_epoch, info.carryOut);
+        filled = _partial || usdtOut == wanted;
     }
 
-    /// @dev Approve and hand the DER to the router, which is the only contract the gateway accepts
-    /// @param _to Recipient on the destination chain
-    /// @param _amount DER amount to bridge (18 decimals)
-    function _bridgeDer(address _to, uint256 _amount) internal returns (bytes memory) {
-        if(derToken == address(0) || derL2Token == address(0)) revert("not initialized");
-        if(gatewayRouter == address(0)) revert("gateway err");
-        if(_to == address(0)) revert("to err");
-        if(_amount == 0) revert("amount err");
-        if(IERC20(derToken).balanceOf(address(this)) < _amount) revert("balance err");
+    /// @dev Sweep the backlog without letting a failing bridge stop the caller
+    function _trySweep() internal {
+        uint256 amount = pendingSweepDer;
+        if (amount == 0) return;
 
-        // Reset first: some ERC20 implementations only allow a non-zero allowance to be changed
-        // through zero
-        IERC20(derToken).safeApprove(gatewayRouter, 0);
-        IERC20(derToken).safeApprove(gatewayRouter, _amount);
+        _sweep(amount, false);
+    }
 
-        bytes memory ret = IPoolBridgeRouter(gatewayRouter).outboundTransferForPool{
-            value: msg.value
-        }(derToken, derL2Token, _to, _amount);
+    /// @dev Bridge the backlog through the router, shared by `sweepDer` and `_trySweep`
+    /// @param _amount DER to bridge (18 decimals)
+    /// @param _strict True to bubble failures up as reverts, false to report and continue
+    function _sweep(uint256 _amount, bool _strict) internal {
+        // A balance below the ledger means DER left this contract without going through `swap`,
+        // so there is nothing to bridge. The caller decides how that surfaces
+        if (IERC20(derToken).balanceOf(address(this)) < _amount) {
+            if (_strict) revert DerBalanceErr();
+            emit SweepFailed(_amount);
+            return;
+        }
 
-        emit DerBridged(msg.sender, _to, _amount, derL2Token);
+        // Outside the try below: a token that rejects the approval still reverts the caller,
+        // only the gateway round trip is allowed to fail quietly. `forceApprove` handles tokens
+        // that reject a non-zero to non-zero change on its own
+        IERC20(derToken).forceApprove(router, _amount);
 
-        return ret;
+        try IPoolBridgeRouter(router).outboundTransferForPool{ value: msg.value }(
+            derToken, derL2Token, derBurner, _amount
+        ) {
+            pendingSweepDer = 0;
+            emit DerSwept(derBurner, _amount);
+        } catch (bytes memory reason) {
+            if (_strict) {
+                // The caller asked for the real reason, so bubble the router's own revert up
+                assembly {
+                    revert(add(reason, 32), mload(reason))
+                }
+            }
+            emit SweepFailed(_amount);
+        }
     }
 }
